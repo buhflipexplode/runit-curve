@@ -148,6 +148,12 @@ if [ "$in_container" = 0 ]; then
 		done <"$mf"
 	done
 
+	for _i2cdev in /dev/i2c-[0-9]*; do
+		[ -c "$_i2cdev" ] || continue
+		chgrp video "$_i2cdev" 2>/dev/null || :
+		chmod 0660 "$_i2cdev" 2>/dev/null || :
+	done
+
 	# Create NVIDIA character device nodes when the nvidia kernel module is loaded.
 	if [ -d /sys/module/nvidia ]; then
 		if command -v nvidia-modprobe >/dev/null 2>&1; then

@@ -6,7 +6,7 @@
 set -eu
 
 PROG="runsvdir-user"
-VERSION="0.2.1"
+VERSION="0.2.2"
 
 UID_NUM=$(id -u)
 : "${HOME:=/tmp}"
