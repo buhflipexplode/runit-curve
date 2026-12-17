@@ -5,5 +5,9 @@ exec 2>&1
 [ -r ./conf ] && . ./conf
 mkdir -p /run/runit
 rm -f /run/runit/mdevd.ready
+ln -snf /proc/self/fd /dev/fd 2>/dev/null || :
+ln -snf /proc/self/fd/0 /dev/stdin 2>/dev/null || :
+ln -snf /proc/self/fd/1 /dev/stdout 2>/dev/null || :
+ln -snf /proc/self/fd/2 /dev/stderr 2>/dev/null || :
 # shellcheck disable=SC2086
 exec /usr/bin/mdevd -C -v 2 -O 4 -D 3 -f /etc/mdev.conf ${MDEVD_OPTS:-} 3>/run/runit/mdevd.ready

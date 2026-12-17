@@ -42,9 +42,186 @@ mount_virt() {
 	is_mounted "$mp" || mount -t "$fstype" -o "$opts" "$fstype" "$mp" 2>/dev/null || :
 }
 
+setup_dev_std_links() {
+	ln -snf /proc/self/fd /dev/fd 2>/dev/null || :
+	ln -snf /proc/self/fd/0 /dev/stdin 2>/dev/null || :
+	ln -snf /proc/self/fd/1 /dev/stdout 2>/dev/null || :
+	ln -snf /proc/self/fd/2 /dev/stderr 2>/dev/null || :
+}
+
+sanitize_wakeup_sources() {
+	_usb_root=${WAKEUP_SYS_USB:-/sys/bus/usb/devices}
+	_pci_root=${WAKEUP_SYS_PCI:-/sys/bus/pci/devices}
+	_acpi_wake=${WAKEUP_PROC_ACPI:-/proc/acpi/wakeup}
+	_kbd_usb_ctrls=""
+
+	# 1. Disable USB wakeup on hubs, Bluetooth radios, mice, and 2.4G wireless
+	#    mouse/combo receivers; preserve wakeup strictly on pure USB keyboards
+	#    (bInterfaceClass=03, bInterfaceSubClass=01, bInterfaceProtocol=01 with
+	#    no mouse interface bInterfaceClass=03/bInterfaceProtocol=02).
+	for _udev in "$_usb_root"/*; do
+		[ -e "$_udev" ] || continue
+		_ubn=${_udev##*/}
+		case "$_ubn" in
+			*:*) continue ;;
+		esac
+		[ -w "$_udev/power/wakeup" ] || continue
+
+		_dev_cls=$(cat "$_udev/bDeviceClass" 2>/dev/null || :)
+		_prod=""
+		if [ -r "$_udev/product" ]; then
+			_prod=$(tr '[:upper:]' '[:lower:]' <"$_udev/product" 2>/dev/null || :)
+		fi
+		_has_kbd=0
+		_has_mouse=0
+		_bad_if=0
+
+		for _uif in "$_udev"/"$_ubn":*; do
+			[ -d "$_uif" ] || continue
+			_icls=$(cat "$_uif/bInterfaceClass" 2>/dev/null || :)
+			_isub=$(cat "$_uif/bInterfaceSubClass" 2>/dev/null || :)
+			_ipro=$(cat "$_uif/bInterfaceProtocol" 2>/dev/null || :)
+			if [ "$_icls" = "03" ] && [ "$_isub" = "01" ] && [ "$_ipro" = "01" ]; then
+				_has_kbd=1
+			fi
+			if [ "$_icls" = "03" ] && [ "$_ipro" = "02" ]; then
+				_has_mouse=1
+			fi
+			if [ "$_icls" = "09" ] || [ "$_icls" = "e0" ]; then
+				_bad_if=1
+			fi
+		done
+
+		_pure_kbd=0
+		if [ "$_has_kbd" = 1 ] && [ "$_has_mouse" = 0 ] && [ "$_bad_if" = 0 ]; then
+			case "$_dev_cls" in
+				09|e0) _pure_kbd=0 ;;
+				*) _pure_kbd=1 ;;
+			esac
+			case "$_prod" in
+				*receiver*|*mouse*|*bluetooth*|*hub*) _pure_kbd=0 ;;
+			esac
+		fi
+
+		if [ "$_pure_kbd" = 1 ]; then
+			printf '%s\n' enabled >"$_udev/power/wakeup" 2>/dev/null || :
+		else
+			printf '%s\n' disabled >"$_udev/power/wakeup" 2>/dev/null || :
+		fi
+	done
+
+	# 2. Identify PCI USB host controllers (class 0x0c03*) that have at least
+	#    one child USB device with power/wakeup=enabled.
+	for _pdev in "$_pci_root"/*; do
+		[ -e "$_pdev" ] || continue
+		_pcls=$(cat "$_pdev/class" 2>/dev/null || :)
+		case "$_pcls" in
+			0x0c03*) ;;
+			*) continue ;;
+		esac
+		_preal=$(readlink -f "$_pdev" 2>/dev/null || :)
+		[ -n "$_preal" ] || continue
+		_has_en_child=0
+		for _udev in "$_usb_root"/*; do
+			[ -e "$_udev" ] || continue
+			_ubn=${_udev##*/}
+			case "$_ubn" in
+				*:*) continue ;;
+			esac
+			_uwk=$(cat "$_udev/power/wakeup" 2>/dev/null || :)
+			[ "$_uwk" = "enabled" ] || continue
+			_ureal=$(readlink -f "$_udev" 2>/dev/null || :)
+			case "$_ureal" in
+				"$_preal"/*)
+					_has_en_child=1
+					break
+					;;
+			esac
+		done
+		if [ "$_has_en_child" = 1 ]; then
+			if [ -z "$_kbd_usb_ctrls" ]; then
+				_kbd_usb_ctrls="$_preal"
+			else
+				_kbd_usb_ctrls="$_kbd_usb_ctrls
+$_preal"
+			fi
+		fi
+	done
+
+	# 3. Toggle *enabled pci:XXXX:XX:XX.X entries in /proc/acpi/wakeup to
+	#    disabled unless that PCI device (or a downstream child on its bridge)
+	#    is an active-keyboard USB host controller.
+	if [ -r "$_acpi_wake" ] && [ -w "$_acpi_wake" ]; then
+		_acpi_rows=$(awk '
+			$3 == "*enabled" && $4 ~ /^pci:/ {
+				print $1, substr($4, 5)
+			}
+		' "$_acpi_wake" 2>/dev/null || :)
+		if [ -n "$_acpi_rows" ]; then
+			printf '%s\n' "$_acpi_rows" | while read -r _adev _abdf; do
+				[ -n "$_adev" ] && [ -n "$_abdf" ] || continue
+				_keep_pci=0
+				if [ -e "$_pci_root/$_abdf" ] && [ -n "$_kbd_usb_ctrls" ]; then
+					_areal=$(readlink -f "$_pci_root/$_abdf" 2>/dev/null || :)
+					if [ -n "$_areal" ]; then
+						_oifs=$IFS
+						IFS='
+'
+						for _uctrl in $_kbd_usb_ctrls; do
+							[ -n "$_uctrl" ] || continue
+							case "$_uctrl" in
+								"$_areal"|"$_areal"/*)
+									_keep_pci=1
+									break
+									;;
+							esac
+						done
+						IFS=$_oifs
+					fi
+				fi
+				if [ "$_keep_pci" = 0 ]; then
+					if awk -v d="$_adev" '$1 == d && $3 == "*enabled" { ok = 1 } END { exit !ok }' "$_acpi_wake" 2>/dev/null; then
+						printf '%s\n' "$_adev" >"$_acpi_wake" 2>/dev/null || :
+					fi
+				fi
+			done
+		fi
+	fi
+
+	# 4. Disable PCIe sysfs power/wakeup on all non-keyboard-USB PCI bridges
+	#    and endpoints.
+	for _pdev in "$_pci_root"/*; do
+		[ -e "$_pdev" ] || continue
+		[ -w "$_pdev/power/wakeup" ] || continue
+		_pwk=$(cat "$_pdev/power/wakeup" 2>/dev/null || :)
+		[ "$_pwk" = "enabled" ] || continue
+		_preal=$(readlink -f "$_pdev" 2>/dev/null || :)
+		_keep_pci=0
+		if [ -n "$_preal" ] && [ -n "$_kbd_usb_ctrls" ]; then
+			_oifs=$IFS
+			IFS='
+'
+			for _uctrl in $_kbd_usb_ctrls; do
+				[ -n "$_uctrl" ] || continue
+				case "$_uctrl" in
+					"$_preal"|"$_preal"/*)
+						_keep_pci=1
+						break
+						;;
+				esac
+			done
+			IFS=$_oifs
+		fi
+		if [ "$_keep_pci" = 0 ]; then
+			printf '%s\n' disabled >"$_pdev/power/wakeup" 2>/dev/null || :
+		fi
+	done
+}
+
 mount_virt /proc proc nosuid,noexec,nodev
 mount_virt /sys sysfs nosuid,noexec,nodev
 mount_virt /dev devtmpfs mode=0755,nosuid
+setup_dev_std_links
 mkdir -p /dev/pts /dev/shm 2>/dev/null || :
 mount_virt /dev/pts devpts gid=5,mode=0620,nosuid,noexec
 mount_virt /dev/shm tmpfs mode=1777,nosuid,nodev
@@ -85,6 +262,7 @@ if [ "$in_container" = 0 ]; then
 		wait "$mpid" 2>/dev/null || :
 		rm -f /run/runit/mdevd.stage1
 	fi
+	setup_dev_std_links
 
 	if [ -f /etc/fstab ]; then
 		if command -v fsck >/dev/null 2>&1; then
@@ -154,11 +332,18 @@ if [ "$in_container" = 0 ]; then
 		chmod 0660 "$_i2cdev" 2>/dev/null || :
 	done
 
-	# Create NVIDIA character device nodes when the nvidia kernel module is loaded.
+	# Create NVIDIA character device nodes (including /dev/nvidia-uvm and
+	# /dev/nvidia-uvm-tools for NVDEC/CUDA/VA-API) when nvidia is loaded.
+	if [ -x /usr/bin/nvidia-modprobe ] && [ -d /sys/module/nvidia ]; then
+		/usr/bin/nvidia-modprobe -c=0 >/dev/null 2>&1 || true
+		/usr/bin/nvidia-modprobe -m >/dev/null 2>&1 || true
+		/usr/bin/nvidia-modprobe -u -c=0 >/dev/null 2>&1 || true
+	fi
 	if [ -d /sys/module/nvidia ]; then
-		if command -v nvidia-modprobe >/dev/null 2>&1; then
-			nvidia-modprobe -c=255 -c=0 -m >/dev/null 2>&1 || :
-			nvidia-modprobe -u -c=0 -c=1 >/dev/null 2>&1 || :
+		if [ ! -x /usr/bin/nvidia-modprobe ] && command -v nvidia-modprobe >/dev/null 2>&1; then
+			nvidia-modprobe -c=0 >/dev/null 2>&1 || true
+			nvidia-modprobe -m >/dev/null 2>&1 || true
+			nvidia-modprobe -u -c=0 >/dev/null 2>&1 || true
 		fi
 		if [ -r /proc/devices ]; then
 			_nvmaj=$(awk '$2 == "nvidia-frontend" { print $1; exit }' /proc/devices 2>/dev/null || :)
@@ -187,6 +372,9 @@ if [ "$in_container" = 0 ]; then
 			chmod 0666 "$_nvdev" 2>/dev/null || :
 		done
 	fi
+
+	# Sanitize USB and ACPI/PCI wakeup sources to prevent spurious S3 self-wake.
+	sanitize_wakeup_sources
 
 	if [ -f /etc/fstab ]; then
 		mount -a -t noproc,nosysfs,nodevtmpfs,notmpfs || msg "warning: mount -a failed"
