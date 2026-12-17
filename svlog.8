@@ -1,0 +1,67 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd December 16, 2026
+.Dt SVLOG 8
+.Os "Curve Linux"
+.Sh NAME
+.Nm svlog
+.Nd view or follow runit service logs on Curve Linux
+.Sh SYNOPSIS
+.Nm
+.Op Fl u | Fl -user
+.Op Fl f | Fl -follow
+.Op Fl n Ar lines
+.Op Fl a | Fl -all
+.Ar service
+.Sh DESCRIPTION
+The
+.Nm
+utility displays or follows
+.Xr svlogd 8
+logs for a
+.Xr runit 8
+service.
+It is equivalent to invoking
+.Ic rsv log .
+.Pp
+In system mode,
+.Nm
+checks
+.Pa /var/log/sv/ Ns Ar service Ns Pa /current ,
+then
+.Pa /var/log/ Ns Ar service Ns Pa /current ,
+and finally falls back to
+.Pa /var/log/ Ns Ar service Ns Pa .log .
+In user mode
+.Pq Fl u ,
+.Nm
+checks
+.Ev XDG_STATE_HOME Ns Pa /sv/ Ns Ar service Ns Pa /current
+(default
+.Pa ~/.local/state/sv/ Ns Ar service Ns Pa /current ) .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl u , Fl -user
+Read logs for a per-user service.
+.It Fl f , Fl -follow
+Live-tail the log file continuously.
+.It Fl n Ar lines , Fl -lines Ar lines
+Display the last
+.Ar lines
+lines (default: 50).
+.It Fl a , Fl -all
+Include rotated
+.Xr svlogd 8
+archive files
+.Pq Pa @*.s , Pa @*.u
+before the current log file.
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl V , Fl -version
+Display the version number and exit.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr rsv 8 ,
+.Xr svlogd 8

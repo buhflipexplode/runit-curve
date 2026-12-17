@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Description: System log daemon (syslogd)
+exec 2>&1
+[ -r ./conf ] && . ./conf
+mkdir -p /var/log
+# shellcheck disable=SC2086
+exec /usr/sbin/syslogd -n -f /etc/syslog.conf ${SYSLOGD_OPTS:-}

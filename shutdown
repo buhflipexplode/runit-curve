@@ -1,0 +1,160 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# shutdown: schedule or cancel system shutdown or restart under runit (ADR 0038).
+set -eu
+
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+
+usage() {
+	echo "usage: shutdown [-h|-P|-H|-r|-k|-c] [time [message ...]]" >&2
+	exit 2
+}
+
+target=0
+warn_only=0
+cancel=0
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--)
+		shift
+		break
+		;;
+	-?*)
+		opts=${1#-}
+		shift
+		while [ -n "$opts" ]; do
+			rest=${opts#?}
+			opt=${opts%"$rest"}
+			opts=$rest
+			case $opt in
+			h|P|H) target=0 ;;
+			r) target=6 ;;
+			k) warn_only=1 ;;
+			c) cancel=1 ;;
+			f|F|n) ;;
+			t)
+				if [ -n "$opts" ]; then
+					opts=
+				elif [ $# -gt 0 ]; then
+					shift
+				else
+					usage
+				fi
+				;;
+			*) usage ;;
+			esac
+		done
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [ "$(id -u)" != 0 ]; then
+	echo "shutdown: must be superuser" >&2
+	exit 1
+fi
+
+notify() {
+	msg=$1
+	if [ -w /dev/console ] 2>/dev/null; then
+		echo "$msg" >/dev/console 2>/dev/null || :
+	fi
+	echo "$msg" >&2
+}
+
+if [ "$cancel" = 1 ]; then
+	if [ -f /run/shutdown.pid ]; then
+		pid=$(cat /run/shutdown.pid 2>/dev/null || :)
+		rm -f /run/shutdown.pid /etc/nologin
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+			kill -TERM "$pid" 2>/dev/null || :
+		fi
+		[ $# -eq 0 ] || notify "shutdown: $*"
+		exit 0
+	fi
+	echo "shutdown: no scheduled shutdown" >&2
+	exit 1
+fi
+
+tspec=${1:-+1}
+[ $# -eq 0 ] || shift
+msg=$*
+
+delay=0
+case $tspec in
+now|+0|0)
+	delay=0
+	;;
+[0-2][0-9]:[0-5][0-9]|[0-9]:[0-5][0-9])
+	th=${tspec%:*}
+	tm=${tspec#*:}
+	th=${th#0}; [ -n "$th" ] || th=0
+	tm=${tm#0}; [ -n "$tm" ] || tm=0
+	[ "$th" -le 23 ] && [ "$tm" -le 59 ] || usage
+	nh=$(date +%H); nh=${nh#0}; [ -n "$nh" ] || nh=0
+	nm=$(date +%M); nm=${nm#0}; [ -n "$nm" ] || nm=0
+	ns=$(date +%S); ns=${ns#0}; [ -n "$ns" ] || ns=0
+	now_s=$((nh * 3600 + nm * 60 + ns))
+	tgt_s=$((th * 3600 + tm * 60))
+	if [ "$tgt_s" -le "$now_s" ]; then
+		delay=$((86400 - now_s + tgt_s))
+	else
+		delay=$((tgt_s - now_s))
+	fi
+	;;
++[0-9]*|[0-9]*)
+	mins=${tspec#+}
+	case $mins in *[!0-9]*|'') usage ;; esac
+	delay=$((mins * 60))
+	;;
+*)
+	usage
+	;;
+esac
+
+action="power-off"
+[ "$target" = 6 ] && action="reboot"
+if [ -n "$msg" ]; then
+	notify "shutdown: system scheduled for $action ($tspec): $msg"
+else
+	notify "shutdown: system scheduled for $action ($tspec)"
+fi
+
+[ "$warn_only" = 0 ] || exit 0
+
+write_nologin() {
+	if [ -n "$msg" ]; then
+		echo "$msg" >/etc/nologin 2>/dev/null || :
+	else
+		echo "System is going down." >/etc/nologin 2>/dev/null || :
+	fi
+}
+
+if [ "$delay" -gt 0 ]; then
+	mkdir -p /run
+	if [ -f /run/shutdown.pid ]; then
+		old=$(cat /run/shutdown.pid 2>/dev/null || :)
+		if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+			echo "shutdown: another shutdown is already scheduled (pid $old)" >&2
+			exit 1
+		fi
+	fi
+	echo "$$" >/run/shutdown.pid
+	trap 'rm -f /run/shutdown.pid /etc/nologin; exit 0' INT TERM
+	if [ "$delay" -gt 300 ]; then
+		sleep "$((delay - 300))" &
+		wait $!
+		delay=300
+	fi
+	write_nologin
+	sleep "$delay" &
+	wait $!
+	rm -f /run/shutdown.pid /etc/nologin
+fi
+
+exec /usr/sbin/runit-init "$target"

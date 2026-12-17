@@ -1,0 +1,146 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd December 16, 2026
+.Dt RSV 8
+.Os "Curve Linux"
+.Sh NAME
+.Nm rsv
+.Nd manage runit system and user services on Curve Linux
+.Sh SYNOPSIS
+.Nm
+.Op Fl u | Fl -user
+.Op Fl r Ar root
+.Op Fl w Ar seconds
+.Op Ar command Op Ar arg ...
+.Sh DESCRIPTION
+The
+.Nm
+utility provides a unified interface for inspecting, enabling, disabling,
+controlling, and viewing logs of
+.Xr runit 8
+services on Curve Linux.
+.Pp
+By default,
+.Nm
+manages system services stored under
+.Pa /etc/sv
+and activated in
+.Pa /var/service .
+When invoked with
+.Fl u
+or
+.Fl -user ,
+.Nm
+operates on per-user services stored under
+.Ev XDG_CONFIG_HOME Ns Pa /service
+(default
+.Pa ~/.config/service )
+using templates from
+.Pa /etc/user-sv
+(and optional user templates in
+.Ev XDG_CONFIG_HOME Ns Pa /user-sv ) ,
+with runtime supervision state in
+.Ev XDG_RUNTIME_DIR Ns Pa /runsvdir
+and logs in
+.Ev XDG_STATE_HOME Ns Pa /sv .
+.Pp
+The global options are as follows:
+.Bl -tag -width Ds
+.It Fl u , Fl -user
+Operate on per-user services supervised by
+.Ic runsvdir-user .
+.It Fl r Ar root , Fl -root Ar root
+Operate on an alternate root directory in system mode (useful for chroot or
+offline image configuration).
+.It Fl w Ar seconds , Fl -wait Ar seconds
+Set the timeout in seconds passed to
+.Xr sv 8
+(default: 7).
+.It Fl h , Fl -help
+Display a usage summary and exit.
+.It Fl V , Fl -version
+Display the version number and exit.
+.El
+.Sh COMMANDS
+.Bl -tag -width Ds
+.It Cm status Op Ar service ...
+Display a formatted table showing service name, enabled state
+.Pq Cm ENABLED No or Cm DISABLED ,
+live
+.Xr runsv 8
+state
+.Pq Cm up , Cm down , Cm finish , No or Cm stopped ,
+PID, uptime, and the one-line
+.Ql # Description:
+comment parsed from each service's
+.Pa run
+script.
+This is the default command when no arguments are supplied.
+.It Cm list Op Ar service ...
+Alias for
+.Cm status .
+.It Cm enable Oo Fl -now Oc Ar service ...
+Enable one or more services.
+When
+.Fl -now
+is given on a live system, wait briefly for
+.Xr runsv 8
+to attach and start the service.
+.It Cm disable Oo Fl -now Oc Ar service ...
+Cleanly stop each service with
+.Ic sv down
+and terminate its supervisor with
+.Ic sv exit ,
+waiting briefly for
+.Xr runsv 8
+to exit before removing the active symlink or user service entry so no orphaned
+.Xr runsv 8
+processes remain.
+.It Cm start | stop | restart | reload | hup | once | check Ar service ...
+Resolve short service names against the active service directory and pass the
+action to
+.Xr sv 8 .
+Low-level actions
+.Cm up ,
+.Cm down ,
+.Cm pause ,
+.Cm cont ,
+.Cm term ,
+.Cm kill ,
+.Cm force-stop ,
+and
+.Cm force-restart
+are also supported.
+.It Cm log Oo Fl f Oc Oo Fl n Ar lines Oc Oo Fl a Oc Ar service
+View or live-tail logs for
+.Ar service ;
+see
+.Xr svlog 8 .
+.El
+.Sh FILES
+.Bl -tag -width /etc/runit/runsvdir/default -compact
+.It Pa /etc/sv
+Available system service definitions.
+.It Pa /var/service
+Active system runlevel service directory.
+.It Pa /var/log/sv
+System
+.Xr svlogd 8
+service logs.
+.It Pa /etc/user-sv
+Available per-user service templates.
+.It Pa ~/.config/service
+Active per-user service directory.
+.It Pa ~/.local/state/sv
+Per-user
+.Xr svlogd 8
+service logs.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr runit 8 ,
+.Xr runsv 8 ,
+.Xr runsvdir 8 ,
+.Xr sv 8 ,
+.Xr svlog 8 ,
+.Xr svlogd 8

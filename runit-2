@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# /etc/runit/2: service supervision stage (ADR 0003, DW5).
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+
+exec env - PATH="$PATH" runsvdir -P /var/service \
+	'log: ...........................................................................................................................................................'

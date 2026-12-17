@@ -1,0 +1,170 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# runsvdir-user - Per-user runit service supervisor helper for Curve Linux.
+set -eu
+
+PROG="runsvdir-user"
+VERSION="0.2.1"
+
+UID_NUM=$(id -u)
+: "${HOME:=/tmp}"
+CFG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+RT_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$UID_NUM}
+
+USER_SV_DIR="$CFG_HOME/service"
+USER_RUN_DIR="$RT_DIR/runsvdir"
+USER_LOG_DIR="$STATE_HOME/sv"
+PIDFILE="$USER_RUN_DIR/runsvdir.pid"
+
+usage() {
+	cat <<'EOF'
+usage: runsvdir-user [run|stop|status|-h|--help|-V|--version]
+
+Supervise per-user runit services under ${XDG_CONFIG_HOME:-$HOME/.config}/service.
+Runtime supervise state lives in ${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$UID}/runsvdir,
+and logs live in ${XDG_STATE_HOME:-$HOME/.local/state}/sv/<service>.
+EOF
+}
+
+pid_is_ours() {
+	_p=$1
+	case "$_p" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	[ -d "/proc/$_p" ] || return 1
+	if [ -r "/proc/$_p/cmdline" ]; then
+		tr '\0' ' ' <"/proc/$_p/cmdline" 2>/dev/null | grep -q "runsvdir-user" && return 0
+		return 1
+	fi
+	kill -0 "$_p" 2>/dev/null
+}
+
+CMD=${1:-run}
+case "$CMD" in
+-h|--help|help)
+	usage
+	exit 0
+	;;
+-V|--version|version)
+	printf '%s %s\n' "$PROG" "$VERSION"
+	exit 0
+	;;
+status)
+	if [ -r "$PIDFILE" ]; then
+		_old=$(cat "$PIDFILE" 2>/dev/null || true)
+		if pid_is_ours "$_old"; then
+			printf 'runsvdir-user: running (pid %s) on %s\n' "$_old" "$USER_SV_DIR"
+			exit 0
+		fi
+	fi
+	printf 'runsvdir-user: stopped\n'
+	exit 3
+	;;
+stop)
+	if [ -r "$PIDFILE" ]; then
+		_old=$(cat "$PIDFILE" 2>/dev/null || true)
+		if pid_is_ours "$_old"; then
+			kill -TERM "$_old" 2>/dev/null || true
+			_t=0
+			while [ "$_t" -lt 50 ] && pid_is_ours "$_old"; do
+				sleep 0.1
+				_t=$((_t + 1))
+			done
+		fi
+		rm -f "$PIDFILE"
+	fi
+	exit 0
+	;;
+run|start)
+	;;
+*)
+	printf '%s: error: unknown command: %s\n' "$PROG" "$CMD" >&2
+	exit 1
+	;;
+esac
+
+mkdir -p "$USER_SV_DIR" "$USER_RUN_DIR" "$USER_LOG_DIR"
+chmod 0700 "$USER_RUN_DIR" 2>/dev/null || :
+
+if [ -r "$PIDFILE" ]; then
+	_existing=$(cat "$PIDFILE" 2>/dev/null || true)
+	if [ -n "$_existing" ] && [ "$_existing" != "$$" ] && pid_is_ours "$_existing"; then
+		exit 0
+	fi
+fi
+
+# Auto-enable desktop user services from /etc/user-sv/* that carry an autostart
+# marker and have not been explicitly disabled by the user.
+if [ -d /etc/user-sv ] && [ -x /usr/bin/rsv ]; then
+	for _tmpl in /etc/user-sv/*; do
+		[ -d "$_tmpl" ] && [ -x "$_tmpl/run" ] || continue
+		[ -e "$_tmpl/autostart" ] || continue
+		_svc=${_tmpl##*/}
+		case "$_svc" in .*) continue ;; esac
+		if [ ! -e "$USER_SV_DIR/$_svc" ] && [ ! -L "$USER_SV_DIR/$_svc" ] && [ ! -e "$USER_SV_DIR/.disabled/$_svc" ]; then
+			/usr/bin/rsv --user enable "$_svc" >/dev/null 2>&1 || :
+		fi
+	done
+fi
+
+# Ensure runtime supervise symlinks point to this session's USER_RUN_DIR.
+for _entry in "$USER_SV_DIR"/*; do
+	[ -d "$_entry" ] || continue
+	_svc=${_entry##*/}
+	case "$_svc" in .*) continue ;; esac
+	if [ -L "$_entry/supervise" ] || [ ! -e "$_entry/supervise" ]; then
+		ln -snf "$USER_RUN_DIR/supervise.$_svc" "$_entry/supervise"
+	fi
+	if [ -d "$_entry/log" ]; then
+		if [ -L "$_entry/log/supervise" ] || [ ! -e "$_entry/log/supervise" ]; then
+			ln -snf "$USER_RUN_DIR/supervise.$_svc-log" "$_entry/log/supervise"
+		fi
+	fi
+done
+
+printf '%s\n' "$$" >"$PIDFILE"
+
+RVD_PID=""
+STOPPING=0
+
+cleanup() {
+	[ "$STOPPING" -eq 0 ] || return 0
+	STOPPING=1
+	for _entry in "$USER_SV_DIR"/*; do
+		[ -d "$_entry" ] || continue
+		_svc=${_entry##*/}
+		case "$_svc" in .*) continue ;; esac
+		/usr/bin/sv -w 3 down "$_entry" >/dev/null 2>&1 || true
+		/usr/bin/sv exit "$_entry" >/dev/null 2>&1 || true
+	done
+	if [ -n "$RVD_PID" ] && kill -0 "$RVD_PID" 2>/dev/null; then
+		# SIGHUP instructs runsvdir(8) to send SIGTERM to all runsv children and exit.
+		kill -HUP "$RVD_PID" 2>/dev/null || true
+		_i=0
+		while [ "$_i" -lt 30 ] && kill -0 "$RVD_PID" 2>/dev/null; do
+			sleep 0.1
+			_i=$((_i + 1))
+		done
+		if kill -0 "$RVD_PID" 2>/dev/null; then
+			kill -TERM "$RVD_PID" 2>/dev/null || true
+		fi
+		wait "$RVD_PID" 2>/dev/null || true
+	fi
+	if [ -r "$PIDFILE" ] && [ "$(cat "$PIDFILE" 2>/dev/null || true)" = "$$" ]; then
+		rm -f "$PIDFILE"
+	fi
+}
+
+trap 'cleanup; exit 0' INT TERM HUP
+trap 'cleanup' EXIT
+
+/usr/bin/runsvdir -P "$USER_SV_DIR" \
+	'log: ........................................................................................................................' &
+RVD_PID=$!
+
+while kill -0 "$RVD_PID" 2>/dev/null; do
+	wait "$RVD_PID" 2>/dev/null && break || true
+done

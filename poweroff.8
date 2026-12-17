@@ -1,0 +1,39 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 6, 2025
+.Dt POWEROFF 8
+.Os
+.Sh NAME
+.Nm poweroff
+.Nd power off the system
+.Sh SYNOPSIS
+.Nm
+.Op Fl fnw
+.Sh DESCRIPTION
+The
+.Nm
+utility stops running services and powers off the machine by invoking
+.Ic runit-init 0 .
+Only the superuser may run
+.Nm .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl f
+Bypass
+.Xr runit 8
+and invoke the kernel power-off system call immediately.
+.It Fl n
+With
+.Fl f ,
+do not sync file system buffers before powering off.
+.It Fl w
+Exit without powering off (compatibility option).
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr halt 8 ,
+.Xr reboot 8 ,
+.Xr runit 8 ,
+.Xr runit-init 8 ,
+.Xr shutdown 8

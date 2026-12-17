@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# /etc/runit/ctrlaltdel: console Ctrl-Alt-Del handler (SIGINT to runit).
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+
+if [ -w /dev/console ] 2>/dev/null; then
+	echo "runit: Ctrl-Alt-Del pressed; rebooting" >/dev/console 2>/dev/null || :
+fi
+
+chmod 100 /etc/runit/stopit /etc/runit/reboot 2>/dev/null || :
+exec /usr/sbin/runit-init 6

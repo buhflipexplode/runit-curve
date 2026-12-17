@@ -1,0 +1,43 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# halt: stop the system under runit (ADR 0038).
+set -eu
+
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+
+power=0
+force=0
+nosync=0
+wonly=0
+
+while getopts pfnw opt; do
+	case $opt in
+	p) power=1 ;;
+	f) force=1 ;;
+	n) nosync=1 ;;
+	w) wonly=1 ;;
+	*) echo "usage: halt [-p] [-f] [-n] [-w]" >&2; exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 0 ] || { echo "usage: halt [-p] [-f] [-n] [-w]" >&2; exit 2; }
+
+if [ "$(id -u)" != 0 ]; then
+	echo "halt: must be superuser" >&2
+	exit 1
+fi
+
+[ "$wonly" = 0 ] || exit 0
+
+if [ "$force" = 1 ]; then
+	subcmd=halt
+	[ "$power" = 1 ] && subcmd=poweroff
+	if [ "$nosync" = 1 ]; then
+		exec /usr/bin/curio "$subcmd" -f -n
+	fi
+	exec /usr/bin/curio "$subcmd" -f
+fi
+
+exec /usr/sbin/runit-init 0

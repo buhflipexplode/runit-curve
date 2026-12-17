@@ -1,0 +1,249 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# /etc/runit/1: one-time system initialisation for Curve Linux (ADR 0003,
+# ADR 0017, ADR 0038).
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+umask 022
+
+msg() {
+	echo "runit[1]: $*"
+}
+
+is_mounted() {
+	if command -v mountpoint >/dev/null 2>&1; then
+		mountpoint -q "$1"
+	else
+		awk -v m="$1" '$2 == m { found = 1 } END { exit !found }' /proc/mounts 2>/dev/null
+	fi
+}
+
+root_is_ro() {
+	awk '
+		$2 == "/" {
+			ok = 0
+			n = split($4, o, ",")
+			for (i = 1; i <= n; i++) {
+				if (o[i] == "ro") ok = 1
+			}
+		}
+		END { exit !ok }
+	' /proc/mounts 2>/dev/null
+}
+
+root_fstype() {
+	awk '$2 == "/" { t = $3 } END { print t }' /proc/mounts 2>/dev/null
+}
+
+mount_virt() {
+	mp=$1 fstype=$2 opts=$3
+	mkdir -p "$mp" 2>/dev/null || :
+	is_mounted "$mp" || mount -t "$fstype" -o "$opts" "$fstype" "$mp" 2>/dev/null || :
+}
+
+mount_virt /proc proc nosuid,noexec,nodev
+mount_virt /sys sysfs nosuid,noexec,nodev
+mount_virt /dev devtmpfs mode=0755,nosuid
+mkdir -p /dev/pts /dev/shm 2>/dev/null || :
+mount_virt /dev/pts devpts gid=5,mode=0620,nosuid,noexec
+mount_virt /dev/shm tmpfs mode=1777,nosuid,nodev
+mount_virt /run tmpfs mode=0755,nosuid,nodev
+
+mkdir -p /run/runit /run/lock /run/user
+chmod 0755 /run/user
+rm -f /run/shutdown.pid /run/runit/stopit /run/runit/reboot
+: >/run/runit/stopit
+: >/run/runit/reboot
+chmod 000 /run/runit/stopit /run/runit/reboot
+
+in_container=0
+if [ -e /run/.containerenv ] || [ ! -w /sys ]; then
+	in_container=1
+fi
+
+if [ "$in_container" = 0 ]; then
+	if [ -w /proc/sys/kernel/hotplug ]; then
+		: >/proc/sys/kernel/hotplug
+	fi
+
+	# Stage-1 device coldplug on netlink group 4 before fsck and mount -a (DW6).
+	if command -v mdevd >/dev/null 2>&1 && [ -f /etc/mdev.conf ]; then
+		msg "starting stage-1 mdevd and coldplug"
+		rm -f /run/runit/mdevd.stage1
+		mdevd -v 2 -O 4 -D 3 -f /etc/mdev.conf 3>/run/runit/mdevd.stage1 &
+		mpid=$!
+		i=0
+		while [ ! -s /run/runit/mdevd.stage1 ] && [ "$i" -lt 50 ]; do
+			sleep 0.1
+			i=$((i + 1))
+		done
+		mdevd-coldplug -O 4 || msg "warning: mdevd-coldplug pass 1 returned $?"
+		# Second barrier settles device nodes created by modules loaded in pass 1.
+		mdevd-coldplug -O 4 || msg "warning: mdevd-coldplug pass 2 returned $?"
+		kill -TERM "$mpid" 2>/dev/null || :
+		wait "$mpid" 2>/dev/null || :
+		rm -f /run/runit/mdevd.stage1
+	fi
+
+	if [ -f /etc/fstab ]; then
+		if command -v fsck >/dev/null 2>&1; then
+			if root_is_ro; then
+				msg "checking file systems"
+				fsck -A -T -a
+				frc=$?
+				if [ "$frc" -eq 2 ] || [ "$frc" -eq 3 ]; then
+					msg "file system check requested reboot"
+					/usr/sbin/runit-init 6
+					exit 100
+				elif [ "$frc" -eq 1 ] && [ "$(root_fstype)" = "kestrel" ]; then
+					msg "root kestrel file system repaired; rebooting to reload clean state"
+					/usr/sbin/runit-init 6
+					exit 100
+				elif [ "$frc" -ge 4 ]; then
+					msg "file system check failed (status $frc); starting recovery shell"
+					if [ -x /usr/sbin/sulogin ]; then
+						/usr/sbin/sulogin
+					else
+						/bin/sh
+					fi
+					exit 100
+				fi
+			else
+				msg "checking non-root file systems (/ already mounted rw)"
+				fsck -A -R -T -a
+				frc=$?
+				if [ "$frc" -ge 4 ]; then
+					msg "non-root file system check failed (status $frc); starting recovery shell"
+					if [ -x /usr/sbin/sulogin ]; then
+						/usr/sbin/sulogin
+					else
+						/bin/sh
+					fi
+					exit 100
+				fi
+			fi
+		fi
+		if root_is_ro; then
+			mount -o remount,rw / || msg "warning: could not remount / read-write"
+		fi
+	fi
+
+	for _rf in stopit reboot; do
+		if [ ! -L "/etc/runit/$_rf" ]; then
+			ln -sf "/run/runit/$_rf" "/etc/runit/$_rf" 2>/dev/null \
+				|| chmod 000 "/etc/runit/$_rf" 2>/dev/null || :
+		fi
+	done
+
+	# Static kernel module lists.
+	for mf in /etc/modules /etc/modules-load.d/*.conf; do
+		[ -f "$mf" ] || continue
+		while IFS= read -r line; do
+			line=${line%%#*}
+			# shellcheck disable=SC2086
+			set -- $line
+			[ $# -gt 0 ] || continue
+			modprobe -b "$@" || :
+		done <"$mf"
+	done
+
+	# Create NVIDIA character device nodes when the nvidia kernel module is loaded.
+	if [ -d /sys/module/nvidia ]; then
+		if command -v nvidia-modprobe >/dev/null 2>&1; then
+			nvidia-modprobe -c=255 -c=0 -m >/dev/null 2>&1 || :
+			nvidia-modprobe -u -c=0 -c=1 >/dev/null 2>&1 || :
+		fi
+		if [ -r /proc/devices ]; then
+			_nvmaj=$(awk '$2 == "nvidia-frontend" { print $1; exit }' /proc/devices 2>/dev/null || :)
+			if [ -n "$_nvmaj" ]; then
+				[ -c /dev/nvidiactl ] || mknod -m 666 /dev/nvidiactl c "$_nvmaj" 255 2>/dev/null || :
+				[ -c /dev/nvidia0 ] || mknod -m 666 /dev/nvidia0 c "$_nvmaj" 0 2>/dev/null || :
+				_nvidx=0
+				for _nvgpu in /proc/driver/nvidia/gpus/*; do
+					[ -e "$_nvgpu" ] || break
+					[ -c "/dev/nvidia$_nvidx" ] || mknod -m 666 "/dev/nvidia$_nvidx" c "$_nvmaj" "$_nvidx" 2>/dev/null || :
+					_nvidx=$((_nvidx + 1))
+				done
+				if [ -d /sys/module/nvidia_modeset ]; then
+					[ -c /dev/nvidia-modeset ] || mknod -m 666 /dev/nvidia-modeset c "$_nvmaj" 254 2>/dev/null || :
+				fi
+			fi
+			_uvmmaj=$(awk '$2 == "nvidia-uvm" { print $1; exit }' /proc/devices 2>/dev/null || :)
+			if [ -n "$_uvmmaj" ]; then
+				[ -c /dev/nvidia-uvm ] || mknod -m 666 /dev/nvidia-uvm c "$_uvmmaj" 0 2>/dev/null || :
+				[ -c /dev/nvidia-uvm-tools ] || mknod -m 666 /dev/nvidia-uvm-tools c "$_uvmmaj" 1 2>/dev/null || :
+			fi
+		fi
+		for _nvdev in /dev/nvidiactl /dev/nvidia[0-9]* /dev/nvidia-modeset /dev/nvidia-uvm /dev/nvidia-uvm-tools; do
+			[ -c "$_nvdev" ] || continue
+			chgrp video "$_nvdev" 2>/dev/null || :
+			chmod 0666 "$_nvdev" 2>/dev/null || :
+		done
+	fi
+
+	if [ -f /etc/fstab ]; then
+		mount -a -t noproc,nosysfs,nodevtmpfs,notmpfs || msg "warning: mount -a failed"
+		if command -v swapon >/dev/null 2>&1; then
+			swapon -a 2>/dev/null || :
+		fi
+	fi
+
+	if [ -d /tmp ] && ! is_mounted /tmp; then
+		find /tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || :
+	fi
+	chmod 1777 /tmp 2>/dev/null || :
+	mkdir -p /tmp/.X11-unix 2>/dev/null || :
+	chown 0:0 /tmp/.X11-unix 2>/dev/null || :
+	chmod 1777 /tmp/.X11-unix 2>/dev/null || :
+
+	if [ -c /dev/rtc ] || [ -c /dev/rtc0 ]; then
+		if command -v hwclock >/dev/null 2>&1; then
+			hwclock --hctosys --utc 2>/dev/null || :
+		fi
+	fi
+
+	for sf in /etc/sysctl.conf /etc/sysctl.d/*.conf; do
+		[ -f "$sf" ] || continue
+		sysctl -p "$sf" >/dev/null 2>&1 || :
+	done
+
+	if [ -r /etc/hostname ]; then
+		hn=$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' /etc/hostname | sed -n '1p')
+		if [ -n "$hn" ] && [ -w /proc/sys/kernel/hostname ]; then
+			printf '%s\n' "$hn" >/proc/sys/kernel/hostname
+		fi
+	fi
+
+	if command -v ip >/dev/null 2>&1; then
+		ip link set lo up 2>/dev/null || :
+	elif command -v ifconfig >/dev/null 2>&1; then
+		ifconfig lo 127.0.0.1 up 2>/dev/null || :
+	fi
+
+	if [ -f /var/lib/runit/random-seed ] && [ -w /dev/urandom ]; then
+		cat /var/lib/runit/random-seed >/dev/urandom 2>/dev/null || :
+	fi
+
+	if [ -w /proc/sys/kernel/printk ]; then
+		echo "3 4 1 3" >/proc/sys/kernel/printk 2>/dev/null || :
+	fi
+fi
+
+mkdir -p /var/log /var/log/sv
+rm -f /etc/nologin
+
+: >/run/utmp
+chgrp utmp /run/utmp 2>/dev/null || :
+chmod 0664 /run/utmp 2>/dev/null || :
+if [ ! -e /var/log/wtmp ]; then
+	: >/var/log/wtmp 2>/dev/null || :
+fi
+chgrp utmp /var/log/wtmp 2>/dev/null || :
+chmod 0664 /var/log/wtmp 2>/dev/null || :
+
+if [ -x /etc/runit/1.local ]; then
+	/etc/runit/1.local
+fi
+
+exit 0

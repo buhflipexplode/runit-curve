@@ -1,0 +1,734 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Copyright (C) 2026 by buhflipexplode <buhflipexplode@proton.me>
+#
+# rsv / svlog - First-class runit service and log manager for Curve Linux.
+set -eu
+
+INVOKED=${0##*/}
+VERSION="0.2.1"
+
+USER_MODE=0
+ROOT_DIR="/"
+WAIT_SEC=7
+
+die() {
+	printf '%s: error: %s\n' "$INVOKED" "$*" >&2
+	exit 1
+}
+
+warn() {
+	printf '%s: warning: %s\n' "$INVOKED" "$*" >&2
+}
+
+usage_rsv() {
+	cat <<'EOF'
+usage: rsv [-u|--user] [-r <root>] [-w <sec>] [command] [args...]
+
+Commands:
+  status [<svc>...]             Show formatted service table (default)
+  list [<svc>...]               Alias for status
+  enable [--now] <svc>...       Enable service(s)
+  disable [--now] <svc>...      Stop, exit runsv cleanly, and disable service(s)
+  start|stop|restart <svc>...   Control enabled service(s) via sv(8)
+  reload|hup|once|check <svc>...Send control command to enabled service(s)
+  up|down|pause|cont|term|kill  Low-level sv(8) actions
+  force-stop|force-restart      Force stop or restart enabled service(s)
+  log [-f] [-n <N>] [-a] <svc>  View or follow service logs (same as svlog)
+  help                          Show this help message
+  version                       Show version
+
+Options:
+  -u, --user                    Manage per-user services (~/.config/service)
+  -r, --root <dir>              Operate on alternate root directory (system mode)
+  -w, --wait <sec>              Timeout in seconds for sv operations (default: 7)
+  -h, --help                    Show help
+  -V, --version                 Show version
+EOF
+}
+
+usage_svlog() {
+	cat <<'EOF'
+usage: svlog [-u|--user] [-f|--follow] [-n <lines>] [-a|--all] <service>
+
+View or live-tail runit svlogd(8) logs for <service>.
+System logs: /var/log/sv/<svc>/current (fallback: /var/log/<svc>.log)
+User logs:   ${XDG_STATE_HOME:-$HOME/.local/state}/sv/<svc>/current
+EOF
+}
+
+validate_svc() {
+	case "$1" in
+	""|.|..|*/*|.*) die "invalid service name: $1" ;;
+	esac
+}
+
+init_paths() {
+	if [ "$USER_MODE" -eq 1 ]; then
+		if [ "$ROOT_DIR" != "/" ]; then
+			die "--root cannot be combined with --user"
+		fi
+		UID_NUM=$(id -u)
+		: "${HOME:=/tmp}"
+		CFG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+		STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+		RT_DIR=${XDG_RUNTIME_DIR:-/tmp/xdg-runtime-$UID_NUM}
+		SV_SRC="/etc/user-sv"
+		SV_SRC_LOCAL="$CFG_HOME/user-sv"
+		SV_DEFAULT="$CFG_HOME/service"
+		SV_LIVE="$CFG_HOME/service"
+		SV_RUN_DIR="$RT_DIR/runsvdir"
+		SV_LOG_ROOT="$STATE_HOME/sv"
+		IS_LIVE=1
+	else
+		ROOT_ABS=$(cd -- "$ROOT_DIR" && pwd -P) || die "cannot access root: $ROOT_DIR"
+		if [ "$ROOT_ABS" = "/" ]; then
+			PFX=""
+			IS_LIVE=1
+		else
+			PFX=$ROOT_ABS
+			IS_LIVE=0
+		fi
+		SV_SRC="${PFX}/etc/sv"
+		SV_SRC_LOCAL=""
+		SV_DEFAULT="${PFX}/etc/runit/runsvdir/default"
+		SV_LIVE="${PFX}/var/service"
+		SV_RUN_DIR="${PFX}/run/runit"
+		SV_LOG_ROOT="${PFX}/var/log/sv"
+	fi
+}
+
+find_template() {
+	_svc=$1
+	if [ -n "$SV_SRC_LOCAL" ] && [ -d "$SV_SRC_LOCAL/$_svc" ]; then
+		printf '%s\n' "$SV_SRC_LOCAL/$_svc"
+		return 0
+	fi
+	if [ -d "$SV_SRC/$_svc" ]; then
+		printf '%s\n' "$SV_SRC/$_svc"
+		return 0
+	fi
+	return 1
+}
+
+svc_enabled_dir() {
+	if [ "$USER_MODE" -eq 1 ]; then
+		printf '%s\n' "$SV_DEFAULT"
+	elif [ "$IS_LIVE" -eq 1 ] && [ -d "$SV_LIVE" ]; then
+		printf '%s\n' "$SV_LIVE"
+	else
+		printf '%s\n' "$SV_DEFAULT"
+	fi
+}
+
+is_enabled() {
+	_svc=$1
+	_ed=$(svc_enabled_dir)
+	[ -L "$_ed/$_svc" ] || [ -d "$_ed/$_svc" ]
+}
+
+runsv_is_alive() {
+	_dir=$1
+	[ -d "$_dir" ] || return 1
+	_out=$(/usr/bin/sv status "$_dir" 2>&1 || true)
+	case "$_out" in
+	run:*|down:*|finish:*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+get_svc_desc() {
+	_runf=$1
+	if [ ! -r "$_runf" ]; then
+		printf '%s\n' "-"
+		return 0
+	fi
+	awk '
+		BEGIN { desc = ""; fb = "" }
+		NR == 1 && /^#!/ { next }
+		NR > 15 { exit }
+		/^#[[:space:]]*[Dd][Ee][Ss][Cc][Rr][Ii][Pp][Tt][Ii][Oo][Nn]:/ {
+			sub(/^#[[:space:]]*[Dd][Ee][Ss][Cc][Rr][Ii][Pp][Tt][Ii][Oo][Nn]:[[:space:]]*/, "")
+			sub(/[[:space:]]+$/, "")
+			desc = $0
+			exit
+		}
+		/^#/ {
+			line = $0
+			sub(/^#[[:space:]]*/, "", line)
+			sub(/[[:space:]]+$/, "", line)
+			if (line != "" && fb == "" &&
+			    line !~ /^SPDX-License-Identifier:/ &&
+			    line !~ /^Copyright/ &&
+			    line !~ /^shellcheck/) {
+				fb = line
+			}
+		}
+		END {
+			if (desc != "") print desc
+			else if (fb != "") print fb
+			else print "-"
+		}
+	' "$_runf" 2>/dev/null || printf '%s\n' "-"
+}
+
+format_uptime() {
+	_sec=$1
+	case "$_sec" in
+	''|*[!0-9]*) printf '%s\n' "-"; return 0 ;;
+	esac
+	if [ "$_sec" -lt 60 ]; then
+		printf '%ss\n' "$_sec"
+	elif [ "$_sec" -lt 3600 ]; then
+		printf '%sm%ss\n' "$((_sec / 60))" "$((_sec % 60))"
+	elif [ "$_sec" -lt 86400 ]; then
+		printf '%sh%sm\n' "$((_sec / 3600))" "$(((_sec % 3600) / 60))"
+	else
+		printf '%sd%sh\n' "$((_sec / 86400))" "$(((_sec % 86400) / 3600))"
+	fi
+}
+
+parse_status_line() {
+	_line=$1
+	awk -v line="$_line" '
+		BEGIN {
+			state = "down"
+			pid = "-"
+			secs = "-"
+			if (line ~ /^run:/) {
+				state = "up"
+			} else if (line ~ /^finish:/) {
+				state = "finish"
+			} else if (line ~ /^down:/) {
+				state = "down"
+			} else {
+				print "stopped\t-\t-"
+				exit
+			}
+			first = line
+			sub(/;.*$/, "", first)
+			if (match(first, /\(pid [0-9]+\)/)) {
+				pid = substr(first, RSTART + 5, RLENGTH - 6)
+			}
+			if (match(first, /[0-9]+s/)) {
+				secs = substr(first, RSTART, RLENGTH - 1)
+			}
+			printf "%s\t%s\t%s\n", state, pid, secs
+		}
+	'
+}
+
+collect_all_services() {
+	_ed=$(svc_enabled_dir)
+	{
+		for _d in "$SV_SRC"/*; do
+			[ -d "$_d" ] || continue
+			_n=${_d##*/}
+			case "$_n" in .*) continue ;; esac
+			printf '%s\n' "$_n"
+		done
+		if [ -n "$SV_SRC_LOCAL" ] && [ -d "$SV_SRC_LOCAL" ]; then
+			for _d in "$SV_SRC_LOCAL"/*; do
+				[ -d "$_d" ] || continue
+				_n=${_d##*/}
+				case "$_n" in .*) continue ;; esac
+				printf '%s\n' "$_n"
+			done
+		fi
+		if [ -d "$_ed" ]; then
+			for _d in "$_ed"/*; do
+				[ -e "$_d" ] || [ -L "$_d" ] || continue
+				_n=${_d##*/}
+				case "$_n" in .*) continue ;; esac
+				printf '%s\n' "$_n"
+			done
+		fi
+	} | sort -u
+}
+
+cmd_status() {
+	_svcs=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-u|--user) USER_MODE=1; shift ;;
+		-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+		-w|--wait) [ $# -ge 2 ] || die "$1 requires seconds"; WAIT_SEC=$2; shift 2 ;;
+		-h|--help) usage_rsv; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option for status: $1" ;;
+		*) break ;;
+		esac
+	done
+	init_paths
+
+	if [ $# -gt 0 ]; then
+		_list=""
+		for _s in "$@"; do
+			validate_svc "$_s"
+			_list="${_list}${_list:+
+}${_s}"
+		done
+	else
+		_list=$(collect_all_services)
+	fi
+
+	printf '%-18s %-9s %-8s %-8s %-9s %s\n' \
+		"SERVICE" "ENABLED" "STATE" "PID" "UPTIME" "DESCRIPTION"
+
+	_ed=$(svc_enabled_dir)
+	_rc=0
+	if [ -z "$_list" ]; then
+		return 0
+	fi
+
+	printf '%s\n' "$_list" | {
+		_err=0
+		while IFS= read -r _svc; do
+			[ -n "$_svc" ] || continue
+			_tmpl=$(find_template "$_svc" 2>/dev/null || true)
+			_en=0
+			if is_enabled "$_svc"; then
+				_en=1
+			fi
+			if [ -z "$_tmpl" ] && [ "$_en" -eq 0 ]; then
+				warn "service not found: $_svc"
+				_err=1
+				continue
+			fi
+			if [ "$_en" -eq 1 ]; then
+				_en_str="ENABLED"
+			else
+				_en_str="DISABLED"
+			fi
+
+			_state="-"
+			_pid="-"
+			_up="-"
+			if [ "$_en" -eq 1 ] && [ "$IS_LIVE" -eq 1 ]; then
+				_raw=$(/usr/bin/sv status "$_ed/$_svc" 2>&1 || true)
+				_parsed=$(parse_status_line "$_raw")
+				_state=$(printf '%s\n' "$_parsed" | awk -F'\t' '{print $1}')
+				_pid=$(printf '%s\n' "$_parsed" | awk -F'\t' '{print $2}')
+				_secs=$(printf '%s\n' "$_parsed" | awk -F'\t' '{print $3}')
+				_up=$(format_uptime "$_secs")
+			fi
+
+			_runf=""
+			if [ -n "$_tmpl" ] && [ -r "$_tmpl/run" ]; then
+				_runf="$_tmpl/run"
+			elif [ -r "$_ed/$_svc/run" ]; then
+				_runf="$_ed/$_svc/run"
+			fi
+			_desc=$(get_svc_desc "$_runf")
+
+			printf '%-18s %-9s %-8s %-8s %-9s %s\n' \
+				"$_svc" "$_en_str" "$_state" "$_pid" "$_up" "$_desc"
+		done
+		exit "$_err"
+	} || _rc=$?
+	return "$_rc"
+}
+
+enable_one_user() {
+	_svc=$1
+	_now=$2
+	_tmpl=$(find_template "$_svc" 2>/dev/null || true)
+	[ -n "$_tmpl" ] && [ -x "$_tmpl/run" ] || \
+		die "user service template not found or missing executable run: $SV_SRC/$_svc/run"
+
+	mkdir -p "$SV_DEFAULT" "$SV_RUN_DIR" "$SV_LOG_ROOT"
+	chmod 0700 "$SV_RUN_DIR" 2>/dev/null || :
+	rm -f "$SV_DEFAULT/.disabled/$_svc"
+
+	_dst="$SV_DEFAULT/$_svc"
+	mkdir -p "$_dst"
+	ln -snf "$_tmpl/run" "$_dst/run"
+	for _opt in finish check; do
+		if [ -x "$_tmpl/$_opt" ]; then
+			ln -snf "$_tmpl/$_opt" "$_dst/$_opt"
+		fi
+	done
+	if [ -f "$_tmpl/conf" ] && [ ! -e "$_dst/conf" ]; then
+		cp "$_tmpl/conf" "$_dst/conf"
+	fi
+	ln -snf "$SV_RUN_DIR/supervise.$_svc" "$_dst/supervise"
+	if [ -x "$_tmpl/log/run" ]; then
+		mkdir -p "$_dst/log"
+		ln -snf "$_tmpl/log/run" "$_dst/log/run"
+		ln -snf "$SV_RUN_DIR/supervise.$_svc-log" "$_dst/log/supervise"
+	fi
+	rm -f "$_dst/down"
+
+	if [ "$_now" -eq 1 ]; then
+		_tries=0
+		_max=$((WAIT_SEC * 5))
+		while [ "$_tries" -lt "$_max" ]; do
+			if runsv_is_alive "$_dst"; then
+				break
+			fi
+			sleep 0.2
+			_tries=$((_tries + 1))
+		done
+		if runsv_is_alive "$_dst"; then
+			/usr/bin/sv -w "$WAIT_SEC" start "$_dst" >/dev/null 2>&1 || \
+				/usr/bin/sv -w "$WAIT_SEC" up "$_dst" >/dev/null 2>&1 || true
+		else
+			warn "user service '$_svc' enabled, but runsvdir-user does not appear to be supervising $SV_DEFAULT yet"
+		fi
+	fi
+	printf 'enabled %s\n' "$_svc"
+}
+
+enable_one_system() {
+	_svc=$1
+	_now=$2
+	[ -x "$SV_SRC/$_svc/run" ] || \
+		die "service not found or missing executable run script: $SV_SRC/$_svc/run"
+
+	_ed=$(svc_enabled_dir)
+	mkdir -p "$_ed"
+	ln -snf "/etc/sv/$_svc" "$_ed/$_svc"
+	rm -f "$SV_SRC/$_svc/down" 2>/dev/null || :
+
+	if [ "$_now" -eq 1 ] && [ "$IS_LIVE" -eq 1 ]; then
+		_tries=0
+		_max=$((WAIT_SEC * 5))
+		while [ "$_tries" -lt "$_max" ]; do
+			if runsv_is_alive "$_ed/$_svc"; then
+				break
+			fi
+			sleep 0.2
+			_tries=$((_tries + 1))
+		done
+		if runsv_is_alive "$_ed/$_svc"; then
+			/usr/bin/sv -w "$WAIT_SEC" start "$_ed/$_svc" >/dev/null 2>&1 || \
+				/usr/bin/sv -w "$WAIT_SEC" up "$_ed/$_svc" >/dev/null 2>&1 || true
+		else
+			warn "service '$_svc' enabled, but runsvdir does not appear to be supervising $_ed yet"
+		fi
+	fi
+	printf 'enabled %s\n' "$_svc"
+}
+
+cmd_enable() {
+	_now=0
+	_svcs=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--now) _now=1; shift ;;
+		-u|--user) USER_MODE=1; shift ;;
+		-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+		-w|--wait) [ $# -ge 2 ] || die "$1 requires seconds"; WAIT_SEC=$2; shift 2 ;;
+		-h|--help) usage_rsv; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option for enable: $1" ;;
+		*)
+			_svcs="${_svcs}${_svcs:+ }${1}"
+			shift
+			;;
+		esac
+	done
+	while [ $# -gt 0 ]; do
+		_svcs="${_svcs}${_svcs:+ }${1}"
+		shift
+	done
+	init_paths
+	[ -n "$_svcs" ] || die "enable requires at least one service name"
+
+	# shellcheck disable=SC2086
+	set -- $_svcs
+	for _svc in "$@"; do
+		validate_svc "$_svc"
+		if [ "$USER_MODE" -eq 1 ]; then
+			enable_one_user "$_svc" "$_now"
+		else
+			enable_one_system "$_svc" "$_now"
+		fi
+	done
+}
+
+wait_runsv_exit() {
+	_dir=$1
+	_tries=0
+	while [ "$_tries" -lt 30 ]; do
+		if ! runsv_is_alive "$_dir"; then
+			return 0
+		fi
+		sleep 0.1
+		_tries=$((_tries + 1))
+	done
+	return 1
+}
+
+disable_one() {
+	_svc=$1
+	_ed=$(svc_enabled_dir)
+	_entry="$_ed/$_svc"
+
+	if [ ! -L "$_entry" ] && [ ! -e "$_entry" ]; then
+		if [ "$USER_MODE" -eq 1 ]; then
+			mkdir -p "$SV_DEFAULT/.disabled"
+			: >"$SV_DEFAULT/.disabled/$_svc"
+		fi
+		printf 'already disabled: %s\n' "$_svc"
+		return 0
+	fi
+
+	# Proper runit lifecycle hygiene: stop service and tell runsv to exit
+	# cleanly BEFORE removing the active service entry so no orphan runsv lingers.
+	if [ "$IS_LIVE" -eq 1 ] && runsv_is_alive "$_entry"; then
+		/usr/bin/sv -w "$WAIT_SEC" down "$_entry" >/dev/null 2>&1 || true
+		/usr/bin/sv exit "$_entry" >/dev/null 2>&1 || true
+		wait_runsv_exit "$_entry" || true
+		if [ -d "$_entry/log" ] && runsv_is_alive "$_entry/log"; then
+			/usr/bin/sv exit "$_entry/log" >/dev/null 2>&1 || true
+			wait_runsv_exit "$_entry/log" || true
+		fi
+	fi
+
+	if [ "$USER_MODE" -eq 1 ]; then
+		rm -rf "$_entry"
+		rm -rf "$SV_RUN_DIR/supervise.$_svc" "$SV_RUN_DIR/supervise.$_svc-log"
+		mkdir -p "$SV_DEFAULT/.disabled"
+		: >"$SV_DEFAULT/.disabled/$_svc"
+	else
+		if [ -L "$_entry" ]; then
+			rm -f "$_entry"
+		else
+			rm -rf "$_entry"
+		fi
+		# Close any tiny race window if runsvdir scanned right between sv exit and rm.
+		if [ "$IS_LIVE" -eq 1 ] && [ -d "$SV_SRC/$_svc" ] && runsv_is_alive "$SV_SRC/$_svc"; then
+			/usr/bin/sv -w "$WAIT_SEC" down "$SV_SRC/$_svc" >/dev/null 2>&1 || true
+			/usr/bin/sv exit "$SV_SRC/$_svc" >/dev/null 2>&1 || true
+			wait_runsv_exit "$SV_SRC/$_svc" || true
+		fi
+	fi
+	printf 'disabled %s\n' "$_svc"
+}
+
+cmd_disable() {
+	_svcs=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--now) shift ;;
+		-u|--user) USER_MODE=1; shift ;;
+		-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+		-w|--wait) [ $# -ge 2 ] || die "$1 requires seconds"; WAIT_SEC=$2; shift 2 ;;
+		-h|--help) usage_rsv; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option for disable: $1" ;;
+		*)
+			_svcs="${_svcs}${_svcs:+ }${1}"
+			shift
+			;;
+		esac
+	done
+	while [ $# -gt 0 ]; do
+		_svcs="${_svcs}${_svcs:+ }${1}"
+		shift
+	done
+	init_paths
+	[ -n "$_svcs" ] || die "disable requires at least one service name"
+
+	# shellcheck disable=SC2086
+	set -- $_svcs
+	for _svc in "$@"; do
+		validate_svc "$_svc"
+		disable_one "$_svc"
+	done
+}
+
+cmd_sv_action() {
+	_action=$1
+	shift
+	_svcs=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-u|--user) USER_MODE=1; shift ;;
+		-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+		-w|--wait) [ $# -ge 2 ] || die "$1 requires seconds"; WAIT_SEC=$2; shift 2 ;;
+		-h|--help) usage_rsv; exit 0 ;;
+		--) shift; break ;;
+		-*) die "unknown option for $_action: $1" ;;
+		*)
+			_svcs="${_svcs}${_svcs:+ }${1}"
+			shift
+			;;
+		esac
+	done
+	while [ $# -gt 0 ]; do
+		_svcs="${_svcs}${_svcs:+ }${1}"
+		shift
+	done
+	init_paths
+	[ "$IS_LIVE" -eq 1 ] || die "cannot run '$_action' on alternate root: $ROOT_DIR"
+	[ -n "$_svcs" ] || die "$_action requires at least one service name"
+
+	_ed=$(svc_enabled_dir)
+	_rc=0
+	# shellcheck disable=SC2086
+	set -- $_svcs
+	for _svc in "$@"; do
+		validate_svc "$_svc"
+		_target="$_ed/$_svc"
+		if [ ! -L "$_target" ] && [ ! -d "$_target" ]; then
+			if find_template "$_svc" >/dev/null 2>&1; then
+				if [ "$USER_MODE" -eq 1 ]; then
+					die "user service '$_svc' is not enabled (run 'rsv --user enable --now $_svc' first)"
+				else
+					die "service '$_svc' is not enabled (run 'rsv enable --now $_svc' first)"
+				fi
+			else
+				die "unknown service '$_svc' (not found in $SV_SRC)"
+			fi
+		fi
+		/usr/bin/sv -w "$WAIT_SEC" "$_action" "$_target" || _rc=$?
+	done
+	return "$_rc"
+}
+
+cmd_log() {
+	_follow=0
+	_lines=50
+	_all=0
+	_svc=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		-u|--user) USER_MODE=1; shift ;;
+		-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+		-f|--follow) _follow=1; shift ;;
+		-a|--all) _all=1; shift ;;
+		-n|--lines)
+			[ $# -ge 2 ] || die "$1 requires a line count"
+			_lines=$2
+			shift 2
+			;;
+		-n?*)
+			_lines=${1#-n}
+			shift
+			;;
+		-h|--help)
+			if [ "$INVOKED" = "svlog" ]; then usage_svlog; else usage_rsv; fi
+			exit 0
+			;;
+		-V|--version)
+			printf '%s %s\n' "$INVOKED" "$VERSION"
+			exit 0
+			;;
+		--) shift; break ;;
+		-*) die "unknown option for log: $1" ;;
+		*)
+			[ -z "$_svc" ] || die "expected a single service name"
+			_svc=$1
+			shift
+			;;
+		esac
+	done
+	if [ $# -gt 0 ]; then
+		[ -z "$_svc" ] || die "expected a single service name"
+		_svc=$1
+	fi
+	[ -n "$_svc" ] || die "specify a service name (try --help)"
+	validate_svc "$_svc"
+	case "$_lines" in
+	''|*[!0-9]*) die "invalid line count: $_lines" ;;
+	esac
+
+	init_paths
+
+	_logfile=""
+	_logdir=""
+	if [ "$USER_MODE" -eq 1 ]; then
+		if [ -r "$SV_LOG_ROOT/$_svc/current" ]; then
+			_logfile="$SV_LOG_ROOT/$_svc/current"
+			_logdir="$SV_LOG_ROOT/$_svc"
+		elif [ -r "$SV_LOG_ROOT/$_svc.log" ]; then
+			_logfile="$SV_LOG_ROOT/$_svc.log"
+		fi
+	else
+		if [ -r "$SV_LOG_ROOT/$_svc/current" ]; then
+			_logfile="$SV_LOG_ROOT/$_svc/current"
+			_logdir="$SV_LOG_ROOT/$_svc"
+		elif [ -r "${PFX}/var/log/$_svc/current" ]; then
+			_logfile="${PFX}/var/log/$_svc/current"
+			_logdir="${PFX}/var/log/$_svc"
+		elif [ -r "${PFX}/var/log/$_svc.log" ]; then
+			_logfile="${PFX}/var/log/$_svc.log"
+		fi
+	fi
+
+	if [ -z "$_logfile" ]; then
+		if [ "$USER_MODE" -eq 1 ]; then
+			die "no log found for user service '$_svc' (checked $SV_LOG_ROOT/$_svc/current)"
+		else
+			die "no log found for service '$_svc' (checked $SV_LOG_ROOT/$_svc/current and ${PFX}/var/log/$_svc.log)"
+		fi
+	fi
+
+	if [ "$_all" -eq 1 ] && [ -n "$_logdir" ]; then
+		for _rot in "$_logdir"/@*.s "$_logdir"/@*.u; do
+			[ -r "$_rot" ] || continue
+			cat "$_rot"
+		done
+		if [ "$_follow" -eq 1 ]; then
+			exec tail -n "$_lines" -f "$_logfile"
+		else
+			cat "$_logfile"
+		fi
+	elif [ "$_follow" -eq 1 ]; then
+		exec tail -n "$_lines" -f "$_logfile"
+	else
+		tail -n "$_lines" "$_logfile"
+	fi
+}
+
+if [ "$INVOKED" = "svlog" ]; then
+	cmd_log "$@"
+	exit $?
+fi
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-u|--user) USER_MODE=1; shift ;;
+	-r|--root) [ $# -ge 2 ] || die "$1 requires a directory"; ROOT_DIR=$2; shift 2 ;;
+	-r?*) ROOT_DIR=${1#-r}; shift ;;
+	-w|--wait) [ $# -ge 2 ] || die "$1 requires seconds"; WAIT_SEC=$2; shift 2 ;;
+	-w?*) WAIT_SEC=${1#-w}; shift ;;
+	-h|--help) usage_rsv; exit 0 ;;
+	-V|--version) printf '%s %s\n' "$INVOKED" "$VERSION"; exit 0 ;;
+	--) shift; break ;;
+	-*) die "unknown option: $1" ;;
+	*) break ;;
+	esac
+done
+
+CMD=${1:-status}
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+status|list|ls)
+	cmd_status "$@"
+	;;
+enable)
+	cmd_enable "$@"
+	;;
+disable)
+	cmd_disable "$@"
+	;;
+start|stop|restart|reload|hup|once|check|up|down|pause|cont|term|kill|force-stop|force-restart)
+	cmd_sv_action "$CMD" "$@"
+	;;
+log|logs)
+	cmd_log "$@"
+	;;
+help)
+	usage_rsv
+	;;
+version)
+	printf '%s %s\n' "$INVOKED" "$VERSION"
+	;;
+*)
+	die "unknown command: $CMD (try 'rsv --help')"
+	;;
+esac

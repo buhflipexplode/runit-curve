@@ -1,0 +1,39 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 6, 2025
+.Dt REBOOT 8
+.Os
+.Sh NAME
+.Nm reboot
+.Nd restart the system
+.Sh SYNOPSIS
+.Nm
+.Op Fl fnw
+.Sh DESCRIPTION
+The
+.Nm
+utility stops running services and restarts the machine by invoking
+.Ic runit-init 6 .
+Only the superuser may run
+.Nm .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl f
+Bypass
+.Xr runit 8
+and invoke the kernel restart system call immediately.
+.It Fl n
+With
+.Fl f ,
+do not sync file system buffers before restarting.
+.It Fl w
+Exit without restarting (compatibility option).
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr halt 8 ,
+.Xr poweroff 8 ,
+.Xr runit 8 ,
+.Xr runit-init 8 ,
+.Xr shutdown 8

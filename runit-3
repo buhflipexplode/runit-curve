@@ -1,0 +1,190 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+#
+# /etc/runit/3: system shutdown and reboot stage (ADR 0003, ADR 0038).
+exec 2>&1
+PATH=/opt/curve/bin:/usr/bin:/usr/sbin
+export PATH
+
+echo "runit[3]: shutting down"
+
+in_container=0
+if [ -e /run/.containerenv ] || [ ! -w /sys ]; then
+	in_container=1
+fi
+
+root_is_ro() {
+	awk '
+		$2 == "/" {
+			ok = 0
+			n = split($4, o, ",")
+			for (i = 1; i <= n; i++) {
+				if (o[i] == "ro") ok = 1
+			}
+		}
+		END { exit !ok }
+	' /proc/mounts 2>/dev/null
+}
+
+self_sid=""
+if [ -r "/proc/$$/stat" ]; then
+	IFS= read -r _st <"/proc/$$/stat" 2>/dev/null || :
+	_rest=${_st##*\) }
+	# shellcheck disable=SC2086
+	set -- $_rest
+	self_sid=${4:-}
+fi
+
+has_other_procs() {
+	for _p in /proc/[0-9]*; do
+		[ -r "$_p/stat" ] || continue
+		_pid=${_p#/proc/}
+		[ "$_pid" = 1 ] && continue
+		[ "$_pid" = 2 ] && continue
+		[ "$_pid" = "$$" ] && continue
+		IFS= read -r _st <"$_p/stat" 2>/dev/null || continue
+		_rest=${_st##*\) }
+		# shellcheck disable=SC2086
+		set -- $_rest
+		# Skip kernel threads (ppid == 2), zombies (state == Z), and stage-3 session.
+		[ "${2:-}" = 2 ] && continue
+		[ "${1:-}" = "Z" ] && continue
+		if [ -n "$self_sid" ] && [ "${4:-}" = "$self_sid" ]; then
+			continue
+		fi
+		return 0
+	done
+	return 1
+}
+
+if [ "$in_container" = 0 ] && [ -r /dev/urandom ]; then
+	if mkdir -p /var/lib/runit 2>/dev/null; then
+		(umask 077 && dd if=/dev/urandom of=/var/lib/runit/random-seed bs=512 count=1 2>/dev/null) || :
+	fi
+fi
+
+# Stop active graphical sessions and per-user service supervisors before
+# stopping seatd/dbus so compositors drop DRM master, restore VT text mode
+# (KD_TEXT), and user daemons flush state cleanly.
+if [ "$in_container" = 0 ] && command -v killall >/dev/null 2>&1; then
+	killall -q -s TERM runsvdir-user curvewm curvewm-x11 yserver Xwayland foot st 2>/dev/null || :
+	i=0
+	while [ "$i" -lt 25 ]; do
+		if ! pidof runsvdir-user curvewm curvewm-x11 yserver Xwayland >/dev/null 2>&1; then
+			break
+		fi
+		sleep 0.1
+		i=$((i + 1))
+	done
+	# Ensure no system or user runsvdir remains to respawn runsv/svlogd.
+	killall -q -s HUP runsvdir 2>/dev/null || :
+	killall -q -s TERM runsvdir 2>/dev/null || :
+fi
+
+set -- /var/service/*
+if [ -e "$1" ] || [ -L "$1" ]; then
+	sv -w 7 force-stop "$@" >/dev/null 2>&1 || :
+	sv -w 7 exit "$@" >/dev/null 2>&1 || :
+	for _svc in "$@"; do
+		if [ -d "$_svc/log" ]; then
+			sv -w 3 force-stop "$_svc/log" >/dev/null 2>&1 || :
+		fi
+	done
+fi
+
+if [ "$in_container" = 0 ]; then
+	if command -v killall5 >/dev/null 2>&1; then
+		if has_other_procs; then
+			echo "runit[3]: sending TERM to remaining processes"
+			killall5 -o "$$" -s TERM 2>/dev/null || :
+			i=0
+			while [ "$i" -lt 15 ] && has_other_procs; do
+				sleep 0.2
+				i=$((i + 1))
+			done
+		fi
+		if has_other_procs; then
+			echo "runit[3]: sending KILL to remaining processes"
+			i=0
+			while [ "$i" -lt 15 ] && has_other_procs; do
+				killall5 -o "$$" -s KILL 2>/dev/null || :
+				sleep 0.2
+				i=$((i + 1))
+			done
+		fi
+		# Allow kernel deferred file/inode eviction after final process exits.
+		sleep 0.1
+	fi
+
+	sync
+	if command -v swapoff >/dev/null 2>&1; then
+		swapoff -a 2>/dev/null || :
+	fi
+
+	# Unmount auxiliary mounts (ESP, data volumes, overlay/fuse, nested tmpfs)
+	# in reverse /proc/mounts order before remounting / read-only.
+	_aux_mps=$(awk '
+		$2 != "/" && $2 != "/proc" && $2 != "/sys" &&
+		$2 != "/dev" && $2 != "/dev/pts" && $2 != "/dev/shm" &&
+		$2 != "/run" {
+			lines[++n] = $2
+		}
+		END {
+			for (i = n; i >= 1; i--) print lines[i]
+		}
+	' /proc/mounts 2>/dev/null || :)
+	if [ -n "$_aux_mps" ]; then
+		printf '%s\n' "$_aux_mps" | while IFS= read -r _mp; do
+			[ -n "$_mp" ] || continue
+			umount "$_mp" 2>/dev/null || umount -r "$_mp" 2>/dev/null || :
+		done
+	fi
+	umount -a -r -d -t noproc,nosysfs,nodevtmpfs,notmpfs,nodevpts 2>/dev/null || :
+
+	# Guarantee / is remounted read-only (with retry & explicit verification)
+	# so filesystems flush a clean unmount checkpoint before poweroff/reboot.
+	i=0
+	while [ "$i" -lt 10 ]; do
+		if root_is_ro; then
+			break
+		fi
+		sync
+		if [ "$i" -lt 9 ]; then
+			mount -o remount,ro / 2>/dev/null || :
+		else
+			mount -o remount,ro / || :
+		fi
+		if root_is_ro; then
+			break
+		fi
+		if command -v killall5 >/dev/null 2>&1; then
+			killall5 -o "$$" -s KILL 2>/dev/null || :
+		fi
+		sleep 0.3
+		i=$((i + 1))
+	done
+
+	if root_is_ro; then
+		echo "runit[3]: root filesystem remounted read-only"
+	else
+		echo "runit[3]: warning: root filesystem still read-write before poweroff/reboot"
+		for _p in /proc/[0-9]*; do
+			[ -r "$_p/stat" ] || continue
+			_pid=${_p#/proc/}
+			[ "$_pid" = 1 ] && continue
+			[ "$_pid" = 2 ] && continue
+			[ "$_pid" = "$$" ] && continue
+			IFS= read -r _st <"$_p/stat" 2>/dev/null || continue
+			_rest=${_st##*\) }
+			# shellcheck disable=SC2086
+			set -- $_rest
+			[ "${2:-}" = 2 ] && continue
+			echo "runit[3]: remaining pid $_pid: $(cat "$_p/comm" 2>/dev/null || echo '?')"
+		done
+	fi
+
+	sync
+	echo "runit[3]: filesystems synced, handing off to init"
+fi
+
+exit 0

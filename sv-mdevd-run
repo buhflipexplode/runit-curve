@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Description: Device event manager (mdevd)
+exec 2>&1
+[ -r ./conf ] && . ./conf
+mkdir -p /run/runit
+rm -f /run/runit/mdevd.ready
+# shellcheck disable=SC2086
+exec /usr/bin/mdevd -C -v 2 -O 4 -D 3 -f /etc/mdev.conf ${MDEVD_OPTS:-} 3>/run/runit/mdevd.ready

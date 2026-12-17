@@ -1,0 +1,45 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 6, 2025
+.Dt HALT 8
+.Os
+.Sh NAME
+.Nm halt
+.Nd stop the system
+.Sh SYNOPSIS
+.Nm
+.Op Fl fnwp
+.Sh DESCRIPTION
+The
+.Nm
+utility stops the system cleanly by asking
+.Xr runit 8
+to enter stage 3 through
+.Ic runit-init 0 .
+Only the superuser may run
+.Nm .
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl f
+Do not notify
+.Xr runit 8 ;
+invoke the kernel halt system call directly (or power-off when
+.Fl p
+is also given).
+.It Fl n
+With
+.Fl f ,
+do not flush file system buffers before halting.
+.It Fl p
+Request power-off after halting.
+.It Fl w
+Exit without halting (compatibility option).
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr poweroff 8 ,
+.Xr reboot 8 ,
+.Xr runit 8 ,
+.Xr runit-init 8 ,
+.Xr shutdown 8

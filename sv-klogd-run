@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+# Description: Kernel log daemon (klogd)
+exec 2>&1
+[ -r ./conf ] && . ./conf
+/usr/bin/sv check /var/service/syslogd >/dev/null 2>&1 || exit 1
+[ -r /proc/kmsg ] || { sleep 5; exit 1; }
+# shellcheck disable=SC2086
+exec /usr/sbin/klogd -n ${KLOGD_OPTS:-}

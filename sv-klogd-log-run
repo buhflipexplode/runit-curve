@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: 0BSD
+mkdir -p /var/log/sv/klogd
+exec /usr/bin/svlogd -tt /var/log/sv/klogd

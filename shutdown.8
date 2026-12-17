@@ -1,0 +1,72 @@
+.\" SPDX-License-Identifier: 0BSD
+.Dd October 6, 2025
+.Dt SHUTDOWN 8
+.Os
+.Sh NAME
+.Nm shutdown
+.Nd schedule or cancel a system shutdown or restart
+.Sh SYNOPSIS
+.Nm
+.Op Fl cHhPkr
+.Op Ar time Op Ar message ...
+.Sh DESCRIPTION
+The
+.Nm
+utility brings the system down cleanly at the requested
+.Ar time
+by invoking
+.Ic runit-init 0
+(power-off) or
+.Ic runit-init 6
+(restart).
+Only the superuser may run
+.Nm .
+.Pp
+The
+.Ar time
+argument may be
+.Cm now ,
+.Cm + Ns Ar minutes
+(default
+.Cm +1 ) ,
+or a 24-hour clock time
+.Ar HH : Ns Ar MM .
+When a delayed shutdown is scheduled,
+.Nm
+records its process ID in
+.Pa /run/shutdown.pid
+and writes
+.Pa /etc/nologin
+five minutes before the deadline.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl c
+Cancel a pending scheduled shutdown and remove
+.Pa /run/shutdown.pid
+and
+.Pa /etc/nologin .
+.It Fl H , Fl h , Fl P
+Power off the system when the deadline arrives (the default).
+.It Fl k
+Write the warning message and exit without shutting down.
+.It Fl r
+Restart the system when the deadline arrives.
+.El
+.Sh FILES
+.Bl -tag -width /run/shutdown.pid -compact
+.It Pa /etc/nologin
+Created within five minutes of shutdown to discourage new logins.
+.It Pa /run/shutdown.pid
+Process ID of a waiting
+.Nm
+instance.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr halt 8 ,
+.Xr poweroff 8 ,
+.Xr reboot 8 ,
+.Xr runit 8 ,
+.Xr runit-init 8
