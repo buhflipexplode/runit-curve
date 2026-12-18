@@ -6,7 +6,7 @@
 set -eu
 
 PROG="runsvdir-user"
-VERSION="0.2.2"
+VERSION="0.2.5"
 
 UID_NUM=$(id -u)
 : "${HOME:=/tmp}"
@@ -100,7 +100,9 @@ fi
 # marker and have not been explicitly disabled by the user.
 if [ -d /etc/user-sv ] && [ -x /usr/bin/rsv ]; then
 	for _tmpl in /etc/user-sv/*; do
-		[ -d "$_tmpl" ] && [ -x "$_tmpl/run" ] || continue
+		if [ ! -d "$_tmpl" ] || [ ! -x "$_tmpl/run" ]; then
+			continue
+		fi
 		[ -e "$_tmpl/autostart" ] || continue
 		_svc=${_tmpl##*/}
 		case "$_svc" in .*) continue ;; esac
@@ -115,6 +117,22 @@ for _entry in "$USER_SV_DIR"/*; do
 	[ -d "$_entry" ] || continue
 	_svc=${_entry##*/}
 	case "$_svc" in .*) continue ;; esac
+	# Services enabled from a /etc/user-sv template symlink their scripts, so
+	# package updates reach users automatically; also link optional check and
+	# finish scripts that a newer package added after the service was enabled.
+	if [ -L "$_entry/run" ]; then
+		_tmpl=$(readlink "$_entry/run" 2>/dev/null || :)
+		_tmpl=${_tmpl%/run}
+		case "$_tmpl" in
+		/etc/user-sv/*)
+			for _opt in check finish; do
+				if [ -x "$_tmpl/$_opt" ] && [ ! -e "$_entry/$_opt" ] && [ ! -L "$_entry/$_opt" ]; then
+					ln -s "$_tmpl/$_opt" "$_entry/$_opt" 2>/dev/null || :
+				fi
+			done
+			;;
+		esac
+	fi
 	if [ -L "$_entry/supervise" ] || [ ! -e "$_entry/supervise" ]; then
 		ln -snf "$USER_RUN_DIR/supervise.$_svc" "$_entry/supervise"
 	fi
@@ -166,5 +184,7 @@ trap 'cleanup' EXIT
 RVD_PID=$!
 
 while kill -0 "$RVD_PID" 2>/dev/null; do
-	wait "$RVD_PID" 2>/dev/null && break || true
+	if wait "$RVD_PID" 2>/dev/null; then
+		break
+	fi
 done

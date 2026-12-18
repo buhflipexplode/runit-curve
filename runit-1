@@ -159,7 +159,9 @@ $_preal"
 		' "$_acpi_wake" 2>/dev/null || :)
 		if [ -n "$_acpi_rows" ]; then
 			printf '%s\n' "$_acpi_rows" | while read -r _adev _abdf; do
-				[ -n "$_adev" ] && [ -n "$_abdf" ] || continue
+				if [ -z "$_adev" ] || [ -z "$_abdf" ]; then
+					continue
+				fi
 				_keep_pci=0
 				if [ -e "$_pci_root/$_abdf" ] && [ -n "$_kbd_usb_ctrls" ]; then
 					_areal=$(readlink -f "$_pci_root/$_abdf" 2>/dev/null || :)
@@ -216,6 +218,146 @@ $_preal"
 			printf '%s\n' disabled >"$_pdev/power/wakeup" 2>/dev/null || :
 		fi
 	done
+}
+
+# Emulate a physical replug of every USB audio device (any interface with
+# bInterfaceClass 01). A warm reboot keeps VBUS powered, so a USB Audio Class
+# function (e.g. Elgato Wave:3) can keep stale clock/streaming state from the
+# previous kernel and enumerate without ever producing sound until it is
+# unplugged. Power-cycling its hub port via port/disable (fallback:
+# authorized 0 -> 1 rebind) forces a fresh kernel enumeration while the
+# stage-1 mdevd is still alive, so the /dev/snd nodes come back with their
+# mdev.conf ownership. Opt out with curve.usb_audio_reset=0 on the kernel
+# command line. All roots are overridable for the fake-sysfs unit test.
+# Returns 0 when at least one device was re-enumerated, 1 otherwise.
+reset_usb_audio_devices() {
+	_ua_root=${USB_AUDIO_RESET_SYS_USB:-/sys/bus/usb/devices}
+	_ua_cmdline=${USB_AUDIO_RESET_PROC_CMDLINE:-/proc/cmdline}
+	_ua_off=${USB_AUDIO_RESET_OFF_TENTHS:-5}
+	_ua_max=${USB_AUDIO_RESET_SETTLE_TENTHS:-45}
+
+	_ua_cl=""
+	if [ -r "$_ua_cmdline" ]; then
+		_ua_cl=$(tr '\t\n' '  ' <"$_ua_cmdline" 2>/dev/null || :)
+	fi
+	case " $_ua_cl " in
+		*" curve.usb_audio_reset=0 "*|*" curve.usb_audio_reset=off "*|*" curve.usb_audio_reset=no "*|*" curve.usb_audio_reset=false "*)
+			msg "USB audio re-enumeration disabled (curve.usb_audio_reset=0)"
+			return 1
+			;;
+	esac
+
+	# 1. Collect USB audio devices: device entries (no colon, not a root
+	#    hub) with at least one audio interface. Composite devices that also
+	#    expose mass storage (bInterfaceClass 08) are skipped so a boot or
+	#    root medium can never be yanked away.
+	_ua_list=""
+	for _udev in "$_ua_root"/*; do
+		[ -d "$_udev" ] || continue
+		_ubn=${_udev##*/}
+		case "$_ubn" in
+			*:*|usb*) continue ;;
+		esac
+		_ua_audio=0
+		_ua_storage=0
+		for _uif in "$_udev"/"$_ubn":*; do
+			[ -r "$_uif/bInterfaceClass" ] || continue
+			_icls=$(cat "$_uif/bInterfaceClass" 2>/dev/null || :)
+			case "$_icls" in
+				01) _ua_audio=1 ;;
+				08) _ua_storage=1 ;;
+			esac
+		done
+		[ "$_ua_audio" = 1 ] || continue
+		if [ "$_ua_storage" = 1 ]; then
+			msg "USB audio device $_ubn also exposes mass storage; not re-enumerating"
+			continue
+		fi
+		_ua_list="$_ua_list $_ubn"
+	done
+	[ -n "$_ua_list" ] || return 1
+
+	# 2. Disconnect: power the hub port off (port/disable 1), or deauthorize.
+	#    The port path is resolved first because the device directory (and
+	#    its port link) disappears as soon as the port is disabled.
+	_ua_done=""
+	for _ubn in $_ua_list; do
+		_udev=$_ua_root/$_ubn
+		_ua_port=""
+		if [ -e "$_udev/port/disable" ]; then
+			_ua_port=$(readlink -f "$_udev/port" 2>/dev/null || :)
+		fi
+		if [ -n "$_ua_port" ] && [ -w "$_ua_port/disable" ] \
+			&& printf '1\n' >"$_ua_port/disable" 2>/dev/null; then
+			_ua_done="$_ua_done port:$_ubn:$_ua_port"
+		elif [ -w "$_udev/authorized" ] \
+			&& printf '0\n' >"$_udev/authorized" 2>/dev/null; then
+			_ua_done="$_ua_done auth:$_ubn:$_udev"
+		else
+			msg "warning: cannot re-enumerate USB audio device $_ubn"
+		fi
+	done
+	[ -n "$_ua_done" ] || return 1
+
+	_ua_t=0
+	while [ "$_ua_t" -lt "$_ua_off" ]; do
+		sleep 0.1
+		_ua_t=$((_ua_t + 1))
+	done
+
+	# 3. Reconnect: power the port back on (or re-authorize).
+	for _ua_ent in $_ua_done; do
+		_ua_kind=${_ua_ent%%:*}
+		_ua_rest=${_ua_ent#*:}
+		_ubn=${_ua_rest%%:*}
+		_ua_path=${_ua_rest#*:}
+		if [ "$_ua_kind" = port ]; then
+			printf '0\n' >"$_ua_path/disable" 2>/dev/null \
+				|| msg "warning: could not re-enable USB port of $_ubn"
+			msg "power-cycled USB audio device $_ubn via port disable"
+		else
+			printf '1\n' >"$_ua_path/authorized" 2>/dev/null \
+				|| msg "warning: could not re-authorize USB audio device $_ubn"
+			msg "re-authorized USB audio device $_ubn"
+		fi
+	done
+
+	# 4. Bounded settle (total cap about 5s including the off time): wait
+	#    until every device is back, authorized, and has a registered ALSA
+	#    card (sound/cardN/controlCN under one of its interfaces).
+	while [ "$_ua_t" -lt "$_ua_max" ]; do
+		_ua_ready=1
+		for _ua_ent in $_ua_done; do
+			_ua_rest=${_ua_ent#*:}
+			_ubn=${_ua_rest%%:*}
+			_udev=$_ua_root/$_ubn
+			_ua_auth=$(cat "$_udev/authorized" 2>/dev/null || :)
+			if [ "$_ua_auth" != 1 ]; then
+				_ua_ready=0
+				break
+			fi
+			_ua_card=0
+			for _ua_ctl in "$_udev"/"$_ubn":*/sound/card*/controlC*; do
+				if [ -e "$_ua_ctl" ]; then
+					_ua_card=1
+					break
+				fi
+			done
+			if [ "$_ua_card" = 0 ]; then
+				_ua_ready=0
+				break
+			fi
+		done
+		[ "$_ua_ready" = 1 ] && break
+		sleep 0.1
+		_ua_t=$((_ua_t + 1))
+	done
+	if [ "$_ua_ready" = 1 ]; then
+		msg "USB audio devices re-enumerated after $((_ua_t * 100)) ms"
+	else
+		msg "warning: USB audio re-enumeration not settled after $((_ua_t * 100)) ms"
+	fi
+	return 0
 }
 
 setup_zram_swap() {
@@ -325,6 +467,12 @@ if [ "$in_container" = 0 ]; then
 		mdevd-coldplug -O 4 || msg "warning: mdevd-coldplug pass 1 returned $?"
 		# Second barrier settles device nodes created by modules loaded in pass 1.
 		mdevd-coldplug -O 4 || msg "warning: mdevd-coldplug pass 2 returned $?"
+		# Re-enumerate USB audio devices (warm-reboot replug emulation) while
+		# mdevd is still alive, then a third barrier so the recreated
+		# /dev/snd nodes are guaranteed to carry root:audio 0660.
+		if reset_usb_audio_devices; then
+			mdevd-coldplug -O 4 || msg "warning: mdevd-coldplug pass 3 returned $?"
+		fi
 		kill -TERM "$mpid" 2>/dev/null || :
 		wait "$mpid" 2>/dev/null || :
 		rm -f /run/runit/mdevd.stage1
