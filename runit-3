@@ -119,6 +119,12 @@ if [ "$in_container" = 0 ]; then
 	sync
 	if command -v swapoff >/dev/null 2>&1; then
 		swapoff -a 2>/dev/null || :
+		if [ -b /dev/zram0 ]; then
+			swapoff /dev/zram0 2>/dev/null || :
+		fi
+	fi
+	if [ -w /sys/block/zram0/reset ]; then
+		printf '1\n' >/sys/block/zram0/reset 2>/dev/null || :
 	fi
 
 	# Unmount auxiliary mounts (ESP, data volumes, overlay/fuse, nested tmpfs)

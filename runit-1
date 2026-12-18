@@ -218,6 +218,73 @@ $_preal"
 	done
 }
 
+setup_zram_swap() {
+	_fstab=${ZRAM_ETC_FSTAB:-/etc/fstab}
+	_swaps=${ZRAM_PROC_SWAPS:-/proc/swaps}
+	_meminfo=${ZRAM_PROC_MEMINFO:-/proc/meminfo}
+	_zsys=${ZRAM_SYS_BLOCK:-/sys/block/zram0}
+	_zdev=${ZRAM_DEV_NODE:-/dev/zram0}
+
+	if [ -r "$_fstab" ] && awk '
+		$0 !~ /^[[:space:]]*(#|$)/ && ($3 == "swap" || $3 == "sw") && $4 !~ /(^|,)noauto(,|$)/ { found = 1 }
+		END { exit !found }
+	' "$_fstab" 2>/dev/null; then
+		return 0
+	fi
+	if [ -r "$_swaps" ] && awk 'NR > 1 && NF > 0 { found = 1 } END { exit !found }' "$_swaps" 2>/dev/null; then
+		return 0
+	fi
+	command -v mkswap >/dev/null 2>&1 || return 0
+	command -v swapon >/dev/null 2>&1 || return 0
+
+	if [ ! -d "$_zsys" ] && command -v modprobe >/dev/null 2>&1; then
+		modprobe -b zram 2>/dev/null || modprobe zram 2>/dev/null || :
+	fi
+	[ -d "$_zsys" ] || return 0
+
+	if [ ! -e "$_zdev" ] && [ -r "$_zsys/dev" ]; then
+		IFS=: read -r _zmaj _zmin <"$_zsys/dev" 2>/dev/null || :
+		if [ -n "${_zmaj:-}" ] && [ -n "${_zmin:-}" ]; then
+			mknod -m 0660 "$_zdev" b "$_zmaj" "$_zmin" 2>/dev/null || :
+		fi
+	fi
+	[ -b "$_zdev" ] || [ "${ZRAM_ALLOW_REGULAR_DEV:-0}" = "1" ] || return 0
+
+	_mem_kb=$(awk '$1 == "MemTotal:" { print $2; exit }' "$_meminfo" 2>/dev/null || :)
+	case "${_mem_kb:-}" in
+		''|*[!0-9]*) return 0 ;;
+	esac
+	[ "$_mem_kb" -ge 65536 ] || return 0
+	_zram_kb=$(( (_mem_kb / 2) / 4 * 4 ))
+	_zram_bytes=$(( _zram_kb * 1024 ))
+
+	_cur_sz=$(cat "$_zsys/disksize" 2>/dev/null || echo 0)
+	if [ "${_cur_sz:-0}" != "0" ] && [ -w "$_zsys/reset" ]; then
+		printf '1\n' >"$_zsys/reset" 2>/dev/null || :
+	fi
+
+	if [ -w "$_zsys/comp_algorithm" ]; then
+		_algos=" $(tr -d '[]' <"$_zsys/comp_algorithm" 2>/dev/null || :) "
+		for _alg in zstd lzo-rle lzo lz4; do
+			case "$_algos" in
+				*" $_alg "*)
+					printf '%s\n' "$_alg" >"$_zsys/comp_algorithm" 2>/dev/null || :
+					break
+					;;
+			esac
+		done
+	fi
+
+	[ -w "$_zsys/disksize" ] || return 0
+	printf '%s\n' "$_zram_bytes" >"$_zsys/disksize" 2>/dev/null || return 0
+
+	if mkswap -q -L zram0 "$_zdev" >/dev/null 2>&1 || mkswap "$_zdev" >/dev/null 2>&1; then
+		if swapon -d -p 100 "$_zdev" 2>/dev/null || swapon -p 100 "$_zdev" 2>/dev/null; then
+			msg "activated zram swap on $_zdev ($((_zram_kb / 1024)) MiB)"
+		fi
+	fi
+}
+
 mount_virt /proc proc nosuid,noexec,nodev
 mount_virt /sys sysfs nosuid,noexec,nodev
 mount_virt /dev devtmpfs mode=0755,nosuid
@@ -383,6 +450,10 @@ if [ "$in_container" = 0 ]; then
 		fi
 	fi
 
+	# Automatically configure compressed zram0 swap (50% of RAM, zstd/lzo-rle,
+	# priority 100) when no swap is configured in /etc/fstab or already active.
+	setup_zram_swap
+
 	if [ -d /tmp ] && ! is_mounted /tmp; then
 		find /tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>/dev/null || :
 	fi
@@ -390,6 +461,11 @@ if [ "$in_container" = 0 ]; then
 	mkdir -p /tmp/.X11-unix 2>/dev/null || :
 	chown 0:0 /tmp/.X11-unix 2>/dev/null || :
 	chmod 1777 /tmp/.X11-unix 2>/dev/null || :
+
+	mkdir -p /var/tmp 2>/dev/null || :
+	chown 0:0 /var/tmp 2>/dev/null || :
+	chmod 1777 /var/tmp 2>/dev/null || :
+	rm -rf /var/tmp/flatpak-cache-* 2>/dev/null || :
 
 	if [ -c /dev/rtc ] || [ -c /dev/rtc0 ]; then
 		if command -v hwclock >/dev/null 2>&1; then
@@ -424,7 +500,9 @@ if [ "$in_container" = 0 ]; then
 	fi
 fi
 
-mkdir -p /var/log /var/log/sv
+mkdir -p /var/log /var/log/sv /var/tmp
+chown 0:0 /var/tmp 2>/dev/null || :
+chmod 1777 /var/tmp 2>/dev/null || :
 rm -f /etc/nologin
 
 : >/run/utmp
